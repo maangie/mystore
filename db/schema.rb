@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_12_182724) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_03_100304) do
   create_table "action_text_rich_texts", force: :cascade do |t|
     t.string "name", null: false
     t.text "body"
@@ -184,6 +184,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_12_182724) do
     t.string "token_prefix"
     t.json "scopes"
     t.integer "channel_id"
+    t.string "created_by_ip_address"
     t.index ["channel_id"], name: "index_spree_api_keys_on_channel_id"
     t.index ["created_by_type", "created_by_id"], name: "index_spree_api_keys_on_created_by"
     t.index ["key_type"], name: "index_spree_api_keys_on_key_type"
@@ -1844,7 +1845,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_12_182724) do
     t.integer "preferred_stock_location_id"
     t.integer "channel_id"
     t.integer "cart_id"
-    t.decimal "fee_total", precision: 19, scale: 4
+    t.decimal "fee_total", precision: 19, scale: 4, default: "0.0"
     t.string "coupon_code"
     t.integer "company_id"
     t.integer "seller_id"
@@ -1920,7 +1921,10 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_12_182724) do
     t.bigint "payment_id"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.string "status"
+    t.string "transaction_id"
     t.index ["payment_id"], name: "index_spree_payment_capture_events_on_payment_id"
+    t.index ["transaction_id"], name: "index_spree_payment_capture_events_on_transaction_id"
   end
 
   create_table "spree_payment_methods", force: :cascade do |t|
@@ -2539,6 +2543,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_12_182724) do
     t.integer "order_id"
     t.string "refunder_type"
     t.decimal "tax_amount", precision: 19, scale: 4, default: "0.0", null: false
+    t.string "status"
+    t.string "failure_reason"
     t.index ["order_id"], name: "index_spree_refunds_on_order_id"
     t.index ["originator_type", "originator_id"], name: "index_spree_refunds_on_originator"
     t.index ["payment_id"], name: "index_spree_refunds_on_payment_id"
@@ -2546,6 +2552,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_12_182724) do
     t.index ["refunder_id"], name: "index_spree_refunds_on_refunder_id"
     t.index ["refunder_type", "refunder_id"], name: "index_spree_refunds_on_refunder_actor"
     t.index ["reimbursement_id"], name: "index_spree_refunds_on_reimbursement_id"
+    t.index ["transaction_id"], name: "index_spree_refunds_on_transaction_id"
   end
 
   create_table "spree_reimbursement_credits", force: :cascade do |t|
