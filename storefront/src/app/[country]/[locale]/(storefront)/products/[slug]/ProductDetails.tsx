@@ -1,6 +1,6 @@
 "use client";
 
-import type { Media, Product, Variant } from "@spree/sdk";
+import type { Media, Product, Seller, Variant } from "@spree/sdk";
 import { CircleCheckBig, CircleX, Loader2, ShoppingBag } from "lucide-react";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
@@ -16,17 +16,24 @@ import { useHiddenPricing } from "@/contexts/HiddenPricingContext";
 import { useStore } from "@/contexts/StoreContext";
 import { useFormatMoney } from "@/hooks/useFormatMoney";
 import { trackAddToCart, trackViewItem } from "@/lib/analytics/gtm";
-import { strikethroughAmount } from "@/lib/utils/price";
+import { initialVariant, strikethroughAmount } from "@/lib/utils/price";
 
 interface ProductDetailsProps {
   product: Product;
   basePath: string;
+  /** Marketplace seller to credit under the title; omit to hide the line. */
+  seller?: Pick<Seller, "name" | "slug"> | null;
 }
 
-export function ProductDetails({ product, basePath }: ProductDetailsProps) {
+export function ProductDetails({
+  product,
+  basePath,
+  seller,
+}: ProductDetailsProps) {
   const { addItem } = useCart();
   const { currency } = useStore();
   const t = useTranslations("products");
+  const ts = useTranslations("sellers");
   const tw = useTranslations("wholesale");
   const formatMoney = useFormatMoney();
   // Non-null inside a HiddenPricingProvider (wholesale `prices_hidden`, guest
@@ -42,17 +49,9 @@ export function ProductDetails({ product, basePath }: ProductDetailsProps) {
   const hasVariants = variants.length > 0;
   const optionTypes = product.option_types || [];
 
-  // Initialize with default variant or first available variant
-  const [selectedVariant, setSelectedVariant] = useState<Variant | null>(() => {
-    if (product.default_variant) {
-      return product.default_variant;
-    }
-    if (hasVariants) {
-      return variants.find((v) => v.purchasable) || variants[0];
-    }
-    // For products without variants, use default variant
-    return product.default_variant || null;
-  });
+  const [selectedVariant, setSelectedVariant] = useState<Variant | null>(() =>
+    initialVariant(product),
+  );
 
   const [quantity, setQuantity] = useState(1);
   const [loading, setLoading] = useState(false);
@@ -139,6 +138,21 @@ export function ProductDetails({ product, basePath }: ProductDetailsProps) {
         {/* Product Info */}
         <div>
           <h1 className="text-3xl font-bold text-gray-900">{product.name}</h1>
+          {seller && (
+            <p className="mt-1 text-sm text-gray-600">
+              {ts.rich("soldBy", {
+                name: seller.name,
+                link: (chunks) => (
+                  <Link
+                    href={`${basePath}/sellers/${seller.slug}`}
+                    className="font-medium text-gray-900 underline-offset-4 hover:underline"
+                  >
+                    {chunks}
+                  </Link>
+                ),
+              })}
+            </p>
+          )}
 
           {/* Price */}
           <div className="mt-4 flex items-center gap-4">

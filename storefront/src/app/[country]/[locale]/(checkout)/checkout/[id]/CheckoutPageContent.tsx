@@ -27,6 +27,10 @@ import {
   PaymentSection,
   type PaymentSectionHandle,
 } from "@/components/checkout/PaymentSection";
+import {
+  PurchaseOrderSection,
+  type PurchaseOrderSectionHandle,
+} from "@/components/checkout/PurchaseOrderSection";
 import { PolicyConsent } from "@/components/policy/PolicyConsent";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useAuth } from "@/contexts/AuthContext";
@@ -44,6 +48,7 @@ import {
   removeDiscountCode,
   removeGiftCard,
   selectDeliveryRate,
+  updateCartPoNumber,
   updateOrderAddresses,
 } from "@/lib/data/checkout";
 import {
@@ -124,6 +129,9 @@ function CheckoutPageContentInner({
   const [loading, setLoading] = useState(!initialData);
   const [error, setError] = useState<string | null>(paymentError);
   const [processing, setProcessing] = useState(false);
+  // A step the payment form shows for the shopper, such as a 3D Secure
+  // challenge, while the payment is processing.
+  const [shopperAction, setShopperAction] = useState(false);
   const [expressAvailable, setExpressAvailable] = useState(false);
   const [saving, setSaving] = useState(false);
   const [sectionErrors, setSectionErrors] = useState<Record<string, string[]>>(
@@ -143,6 +151,7 @@ function CheckoutPageContentInner({
   tRef.current = t;
   const beginCheckoutFiredRef = useRef(false);
   const paymentRef = useRef<PaymentSectionHandle>(null);
+  const purchaseOrderRef = useRef<PurchaseOrderSectionHandle>(null);
 
   // Handle code application (discount code or gift card — single input field)
   const handleApplyCode = useCallback(async (code: string) => {
@@ -387,6 +396,31 @@ function CheckoutPageContentInner({
     [],
   );
 
+  // Handle the purchase-order reference. Written on blur, and once more at
+  // Place Order only if the field still holds something the cart does not.
+  const handleSavePoNumber = useCallback(
+    async (poNumber: string): Promise<boolean> => {
+      const currentOrder = cartRef.current;
+      if (!currentOrder) return false;
+
+      setError(null);
+
+      try {
+        const result = await updateCartPoNumber(currentOrder.id, poNumber);
+        if (!result.success) {
+          setError(result.error || tRef.current("failedToSavePoNumber"));
+          return false;
+        }
+        if (result.cart) setCart(result.cart);
+        return true;
+      } catch {
+        setError(tRef.current("failedToSavePoNumber"));
+        return false;
+      }
+    },
+    [],
+  );
+
   // Handle delivery rate selection
   const handleDeliveryRateSelect = useCallback(
     async (fulfillmentId: string, rateId: string) => {
@@ -433,14 +467,16 @@ function CheckoutPageContentInner({
     [],
   );
 
-  // Handle billing address update (called by PaymentSection before gateway confirmation)
+  // Handle billing address update (called by PaymentSection before gateway
+  // confirmation). Tax can follow the billing address, so the re-priced cart
+  // is shown and handed back.
   const handleUpdateBillingAddress = useCallback(
     async (data: {
       billing_address?: CartAddressParams;
       use_shipping?: boolean;
-    }): Promise<boolean> => {
+    }): Promise<Cart | null> => {
       const currentOrder = cartRef.current;
-      if (!currentOrder) return false;
+      if (!currentOrder) return null;
 
       setError(null);
 
@@ -454,13 +490,14 @@ function CheckoutPageContentInner({
 
         if (!updateResult.success) {
           setError(updateResult.error || tRef.current("failedToSaveBilling"));
-          return false;
+          return null;
         }
 
-        return true;
+        setCart(updateResult.cart);
+        return updateResult.cart;
       } catch {
         setError(tRef.current("failedToSaveBillingRetry"));
-        return false;
+        return null;
       }
     },
     [],
@@ -468,9 +505,9 @@ function CheckoutPageContentInner({
 
   // Handle payment completion (called by PaymentSection after payment is confirmed)
   const handlePaymentComplete = useCallback(
-    async (result: PaymentCompleteResult) => {
+    async (result: PaymentCompleteResult): Promise<boolean> => {
       const currentOrder = cartRef.current;
-      if (!currentOrder) return;
+      if (!currentOrder) return false;
 
       setError(null);
 
@@ -491,7 +528,7 @@ function CheckoutPageContentInner({
                 tRef.current("failedToCompletePaymentSession"),
             );
             setProcessing(false);
-            return;
+            return false;
           }
         }
         // For direct payments, the payment was already created in PaymentSection
@@ -510,7 +547,7 @@ function CheckoutPageContentInner({
             completeResult.error || tRef.current("failedToCompleteOrder"),
           );
           setProcessing(false);
-          return;
+          return false;
         }
 
         // Cache the completed order for the thank-you page
@@ -522,9 +559,11 @@ function CheckoutPageContentInner({
         }
 
         routerRef.current.push(`${basePath}/order-placed/${currentOrder.id}`);
+        return true;
       } catch {
         setError(tRef.current("generalError"));
         setProcessing(false);
+        return false;
       }
     },
     [basePath],
@@ -575,6 +614,34 @@ function CheckoutPageContentInner({
       return;
     }
 
+    // The typed reference may not have reached the cart yet, so write it
+    // before the cart is re-read. A failed write stops the checkout: the order
+    // would otherwise be placed with the reference the buyer was replacing, or
+    // none at all, which no requirement would catch.
+    if ((await purchaseOrderRef.current?.flush()) === false) return;
+
+    // A signed-in customer's email sits in a locked field that never blurs, so
+    // it reaches the cart only alongside an address save. When nothing has
+    // been saved since checkout loaded (a reload onto a cart that already has
+    // an address), write it here so the order isn't refused for a missing
+    // email.
+    const accountEmail = isAuthenticated ? user?.email : undefined;
+    if (accountEmail && cart.email !== accountEmail) {
+      let emailResult: Awaited<ReturnType<typeof updateOrderAddresses>>;
+      try {
+        emailResult = await updateOrderAddresses(cart.id, {
+          email: accountEmail,
+        });
+      } catch {
+        setError(t("generalError"));
+        return;
+      }
+      if (!emailResult.success) {
+        setError(emailResult.error || t("generalError"));
+        return;
+      }
+    }
+
     // Refresh cart to get latest requirements
     const freshOrder = await getCheckoutOrder(cart.id);
     if (!freshOrder) {
@@ -593,13 +660,15 @@ function CheckoutPageContentInner({
       const errorsBySection: Record<string, string[]> = {};
 
       for (const req of prePaymentReqs) {
-        // Map requirement steps to section IDs
+        // Map requirement steps to section IDs.
         const sectionId =
-          req.step === "address"
-            ? "address"
-            : req.step === "delivery"
-              ? "shipping"
-              : req.step;
+          req.field === "po_number" && freshOrder.po_number_required
+            ? "po"
+            : req.step === "address"
+              ? "address"
+              : req.step === "delivery"
+                ? "shipping"
+                : req.step;
         if (!errorsBySection[sectionId]) {
           errorsBySection[sectionId] = [];
         }
@@ -716,11 +785,15 @@ function CheckoutPageContentInner({
         </div>
       )}
 
-      {/* Checkout form sections — dimmed & disabled during express checkout */}
+      {/* Checkout form sections — dimmed & disabled while a payment is
+          processing. A step the shopper must complete in the payment form
+          keeps the rest locked but undimmed, and only that form takes input. */}
       <div
         className={
           processing
-            ? "relative opacity-50 pointer-events-none select-none"
+            ? shopperAction
+              ? "relative pointer-events-none select-none"
+              : "relative opacity-50 pointer-events-none select-none"
             : "relative"
         }
       >
@@ -748,6 +821,20 @@ function CheckoutPageContentInner({
           />
         </div>
 
+        {/* Purchase order — company buyers only, and mandatory for a company
+            that requires one. */}
+        {(cart.company_id || cart.po_number_required) && (
+          <div id="checkout-section-po" className="mt-6">
+            <PurchaseOrderSection
+              ref={purchaseOrderRef}
+              cart={cart}
+              onSave={handleSavePoNumber}
+              processing={processing}
+              errors={sectionErrors.po}
+            />
+          </div>
+        )}
+
         {/* Shipping method */}
         <div id="checkout-section-shipping" className="mt-6">
           <DeliveryMethodSection
@@ -772,6 +859,7 @@ function CheckoutPageContentInner({
             processing={processing}
             setProcessing={setProcessing}
             onSessionMethodChange={setIsSessionPayment}
+            onShopperActionChange={setShopperAction}
             errors={sectionErrors.payment}
           />
         </div>

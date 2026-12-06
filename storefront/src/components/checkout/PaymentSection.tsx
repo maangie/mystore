@@ -15,6 +15,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -26,6 +27,7 @@ import {
   type AdyenPaymentFormHandle,
 } from "@/components/checkout/AdyenPaymentForm";
 import {
+  type PayPalApprovalOutcome,
   PayPalPaymentForm,
   type PayPalPaymentFormHandle,
 } from "@/components/checkout/PayPalPaymentForm";
@@ -41,6 +43,7 @@ import { getCreditCards } from "@/lib/data/credit-cards";
 import {
   createCheckoutPaymentSession,
   createDirectPayment,
+  getCheckoutPaymentSession,
   updateCheckoutPaymentSession,
 } from "@/lib/data/payment";
 import {
@@ -51,7 +54,11 @@ import {
 } from "@/lib/utils/address";
 import { getCardIconType, getCardLabel } from "@/lib/utils/credit-card";
 import { extractBasePath } from "@/lib/utils/path";
-import { resolveGatewayId } from "@/lib/utils/payment-gateway";
+import {
+  adyenMinorUnits,
+  paypalClientId,
+  resolveGatewayId,
+} from "@/lib/utils/payment-gateway";
 
 export type PaymentCompleteResult =
   | { type: "session"; sessionId: string; sessionResult?: string }
@@ -67,15 +74,61 @@ interface PaymentSectionProps {
   countries: Country[];
   isAuthenticated: boolean;
   fetchStates: (countryIso: string) => Promise<State[]>;
+  /** Resolves to the re-priced cart, or null when the address was not saved. */
   onUpdateBillingAddress: (data: {
     billing_address?: CartAddressParams;
     use_shipping?: boolean;
-  }) => Promise<boolean>;
-  onPaymentComplete: (result: PaymentCompleteResult) => Promise<void>;
+  }) => Promise<Cart | null>;
+  /** Resolves true once the order is placed, false when completion failed. */
+  onPaymentComplete: (result: PaymentCompleteResult) => Promise<boolean>;
   processing: boolean;
   setProcessing: (processing: boolean) => void;
   onSessionMethodChange?: (isSessionBased: boolean) => void;
+  /** Whether the payment form shows a step the shopper must complete. */
+  onShopperActionChange?: (shown: boolean) => void;
   errors?: string[];
+}
+
+function amountDueOf(cart: Cart): string | null {
+  return cart.amount_due ?? cart.total;
+}
+
+function sameAmount(
+  left: string | null | undefined,
+  right: string | null | undefined,
+): boolean {
+  if (left == null || right == null) return (left ?? null) === (right ?? null);
+  return parseFloat(left) === parseFloat(right);
+}
+
+/** What a payment session holds once Spree has answered for it. */
+interface SessionSnapshot {
+  /** The amount it charges, or that its PayPal order was created for. */
+  amount: string | null;
+  /** Its provider data, as the gateway form receives it. */
+  data: string;
+  /** Bumped by every amount update, which patches a PayPal order in place. */
+  version: number;
+}
+
+/**
+ * The saved cards one payment method can charge. The list holds every
+ * gateway's cards, and a card saved with another gateway fails there. A
+ * backend that does not name the card's method keeps the whole list.
+ */
+function cardsForMethod(
+  cards: SpreeCreditCard[],
+  method: PaymentMethod | undefined,
+): SpreeCreditCard[] {
+  return cards.filter((card) => {
+    // Typed here because SDK releases before the field was added omit it.
+    const methodId = (
+      card as SpreeCreditCard & { payment_method_id?: string | null }
+    ).payment_method_id;
+    return (
+      card.gateway_payment_profile_id && (!methodId || methodId === method?.id)
+    );
+  });
 }
 
 export function PaymentSection({
@@ -89,6 +142,7 @@ export function PaymentSection({
   processing,
   setProcessing,
   onSessionMethodChange,
+  onShopperActionChange,
   errors,
 }: PaymentSectionProps) {
   const t = useTranslations("checkout");
@@ -110,7 +164,12 @@ export function PaymentSection({
   // prices-hidden guests) must NOT read as zero — that would complete
   // checkout with no payment. Only a real numeric 0 is a free order;
   // an unknown amount falls through to the normal payment path.
-  const rawAmountDue = cart.amount_due ?? cart.total;
+  const rawAmountDue = amountDueOf(cart);
+  // The latest amount due, for checks made after an await.
+  const amountDueRef = useRef(rawAmountDue);
+  useLayoutEffect(() => {
+    amountDueRef.current = rawAmountDue;
+  }, [rawAmountDue]);
   const amountDue =
     rawAmountDue == null ? Number.NaN : parseFloat(rawAmountDue);
   const isZeroAmount = Number.isFinite(amountDue) && amountDue === 0;
@@ -150,6 +209,8 @@ export function PaymentSection({
 
   // ── Saved cards (session-based gateways only) ───────────────────────
   const [savedCards, setSavedCards] = useState<SpreeCreditCard[]>([]);
+  // Every saved card, once loaded; each method shows only its own.
+  const allCardsRef = useRef<SpreeCreditCard[] | null>(null);
   // null = "add new payment method", string = gateway_payment_profile_id
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
 
@@ -162,7 +223,22 @@ export function PaymentSection({
     unknown
   > | null>(null);
   const [paymentSessionId, setPaymentSessionId] = useState<string | null>(null);
+  // Written with the state, so a submit resuming after an await can tell
+  // whether the session it started with is still the current one.
+  const currentSessionIdRef = useRef<string | null>(null);
+  const sessionSnapshotsRef = useRef(new Map<string, SessionSnapshot>());
+  const adoptSessionId = useCallback((sessionId: string | null): void => {
+    currentSessionIdRef.current = sessionId;
+    for (const heldId of sessionSnapshotsRef.current.keys()) {
+      if (heldId !== sessionId) sessionSnapshotsRef.current.delete(heldId);
+    }
+    setPaymentSessionId(sessionId);
+  }, []);
   const [gatewayError, setGatewayError] = useState<string | null>(null);
+  // Set when saving the billing address re-priced the cart. Kept apart from
+  // gatewayError, which a new session clears and which shows only under a
+  // session-based method, so the buyer sees why nothing was charged.
+  const [totalNotice, setTotalNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const gatewayHandleRef = useRef<
     | StripePaymentFormHandle
@@ -171,6 +247,9 @@ export function PaymentSection({
     | null
   >(null);
   const initRef = useRef(false);
+  // Request ID of a saved-card init still loading cards (pending only while
+  // it matches sessionRequestIdRef; any newer session request supersedes it).
+  const pendingInitRequestIdRef = useRef<number | null>(null);
   const sessionRequestIdRef = useRef(0);
   const completionInFlightRef = useRef(false);
 
@@ -195,7 +274,7 @@ export function PaymentSection({
       setLoading(true);
       setGatewayError(null);
       setSessionExternalData(null);
-      setPaymentSessionId(null);
+      adoptSessionId(null);
       gatewayHandleRef.current = null;
 
       try {
@@ -211,6 +290,8 @@ export function PaymentSection({
           externalData.stripe_payment_method_id = cardId;
         }
 
+        // A new session defaults to the amount due when it is created.
+        const requestedAmount = amountDueRef.current;
         const result = await createCheckoutPaymentSession(
           cart.id,
           method.id,
@@ -224,11 +305,17 @@ export function PaymentSection({
           if (extData && Object.keys(extData).length > 0) {
             // Include external_id so gateway forms can access the
             // provider-side session/order ID (e.g. Adyen session ID).
-            setSessionExternalData({
+            const data = {
               ...extData,
               _external_id: result.session.external_id,
+            };
+            sessionSnapshotsRef.current.set(result.session.id, {
+              amount: result.session.amount ?? requestedAmount,
+              data: JSON.stringify(data),
+              version: 0,
             });
-            setPaymentSessionId(result.session.id);
+            setSessionExternalData(data);
+            adoptSessionId(result.session.id);
           } else {
             setGatewayError(t("failedToInitPayment"));
           }
@@ -244,12 +331,66 @@ export function PaymentSection({
         }
       }
     },
-    [cart.id, t],
+    [adoptSessionId, cart.id, t],
   );
 
   // Track the cart total so we can recreate the session when it changes
   const lastTotalRef = useRef<string | null>(null);
   const selectedCardRef = useRef<string | null>(null);
+  // The last of the amount updates in flight, resolving true once the current
+  // session holds the new amount; a payment submit waits for it. Updates run
+  // one after another, so it settles only after every earlier one has.
+  const amountSyncRef = useRef<Promise<boolean> | null>(null);
+
+  // Load saved cards (if authenticated), then create the first session for
+  // `method`. Loading cards is async, so the shopper may pick another method
+  // (or something else may start a session) in the meantime; claiming a
+  // request ID up front lets us detect that and drop the stale init instead
+  // of overwriting the newer selection's session.
+  const initSessionWithSavedCards = useCallback(
+    async (method: PaymentMethod) => {
+      const initRequestId = ++sessionRequestIdRef.current;
+      pendingInitRequestIdRef.current = initRequestId;
+      // Record the amount due now so the total-sync effect doesn't start a
+      // competing session while saved cards are still loading.
+      lastTotalRef.current = rawAmountDue;
+
+      setLoading(true);
+      setGatewayError(null);
+      setSessionExternalData(null);
+      adoptSessionId(null);
+      gatewayHandleRef.current = null;
+
+      let cardId: string | null = null;
+      let methodCards: SpreeCreditCard[] = [];
+
+      if (isAuthenticated) {
+        try {
+          const result = await getCreditCards();
+          allCardsRef.current = result.data;
+          methodCards = cardsForMethod(result.data, method);
+          if (methodCards.length > 0) {
+            const defaultCard =
+              methodCards.find((c) => c.default) || methodCards[0];
+            cardId = defaultCard.gateway_payment_profile_id;
+          }
+        } catch {
+          // Cards failed to load — proceed without saved cards
+        }
+      }
+
+      // Superseded by a newer method selection or session request.
+      if (initRequestId !== sessionRequestIdRef.current) return;
+
+      // This method's cards only: another method's would be charged where
+      // they were never saved.
+      setSavedCards(methodCards);
+      setSelectedCardId(cardId);
+      selectedCardRef.current = cardId;
+      await createSession(cardId, method);
+    },
+    [rawAmountDue, adoptSessionId, createSession, isAuthenticated],
+  );
 
   // On mount: load saved cards (if authenticated + session method), then create initial session
   useEffect(() => {
@@ -259,46 +400,85 @@ export function PaymentSection({
     if (!isSessionBased) return;
 
     initRef.current = true;
+    initSessionWithSavedCards(selectedMethod);
+  }, [selectedMethod, isSessionBased, initSessionWithSavedCards, isZeroAmount]);
 
-    const init = async () => {
-      setLoading(true);
-
-      let initialCardId: string | null = null;
-
-      if (isAuthenticated) {
+  // Moves the live session to `requestedAmount`, in place when the provider
+  // allows it. A payment submit waits for the update through amountSyncRef.
+  const syncSessionAmount = useCallback(
+    (
+      sessionId: string,
+      requestedAmount: string | null,
+      method: PaymentMethod,
+    ): void => {
+      // Tie this sync to the session it updates: if the shopper switches
+      // methods (or another session request starts) before it resolves, its
+      // result must not overwrite the newer session.
+      const syncRequestId = sessionRequestIdRef.current;
+      const sync = async (): Promise<boolean> => {
+        // Sent only once the previous update has settled. Two in flight could
+        // reach the provider out of order, and the older one would patch a
+        // PayPal order back to its amount after the newer one was checked.
+        if (syncRequestId !== sessionRequestIdRef.current) return false;
         try {
-          const result = await getCreditCards();
-          const gatewayCards = result.data.filter(
-            (card) => card.gateway_payment_profile_id,
+          // What a new session defaults to: the total less store credit.
+          const result = await updateCheckoutPaymentSession(
+            cart.id,
+            sessionId,
+            { amount: requestedAmount ?? undefined },
           );
-          setSavedCards(gatewayCards);
-
-          if (gatewayCards.length > 0) {
-            const defaultCard =
-              gatewayCards.find((c) => c.default) || gatewayCards[0];
-            initialCardId = defaultCard.gateway_payment_profile_id;
-            setSelectedCardId(initialCardId);
+          if (syncRequestId !== sessionRequestIdRef.current) return false;
+          if (!result.success || !result.session) {
+            throw new Error("session update rejected");
           }
+          // Providers that can't update in place hand back fresh identifiers;
+          // adopting them remounts the form (the `key` changes), which is the
+          // unavoidable case. Identical data keeps the mounted form untouched.
+          const extData = result.session.external_data;
+          const amount = result.session.amount ?? requestedAmount;
+          const version =
+            (sessionSnapshotsRef.current.get(sessionId)?.version ?? 0) + 1;
+          if (extData && Object.keys(extData).length > 0) {
+            const next = {
+              ...extData,
+              _external_id: result.session.external_id,
+            };
+            sessionSnapshotsRef.current.set(result.session.id, {
+              amount,
+              data: JSON.stringify(next),
+              version,
+            });
+            setSessionExternalData((prev) =>
+              JSON.stringify(prev) === JSON.stringify(next) ? prev : next,
+            );
+            adoptSessionId(result.session.id);
+          } else {
+            const held = sessionSnapshotsRef.current.get(sessionId);
+            if (held) {
+              sessionSnapshotsRef.current.set(sessionId, {
+                ...held,
+                amount,
+                version,
+              });
+            }
+          }
+          return true;
         } catch {
-          // Cards failed to load — proceed without saved cards
+          if (syncRequestId !== sessionRequestIdRef.current) return false;
+          // Gateway doesn't support in-place updates — fall back to the
+          // destructive recreate rather than paying against a stale amount.
+          createSession(selectedCardRef.current, method);
+          return false;
         }
-      }
-
-      selectedCardRef.current = initialCardId;
-      lastTotalRef.current = cart.total;
-
-      await createSession(initialCardId, selectedMethod);
-    };
-
-    init();
-  }, [
-    selectedMethod,
-    isSessionBased,
-    isAuthenticated,
-    createSession,
-    cart.total,
-    isZeroAmount,
-  ]);
+      };
+      const previous = amountSyncRef.current;
+      const syncing = (previous ? previous.then(sync) : sync()).finally(() => {
+        if (amountSyncRef.current === syncing) amountSyncRef.current = null;
+      });
+      amountSyncRef.current = syncing;
+    },
+    [adoptSessionId, cart.id, createSession],
+  );
 
   // When the cart total changes, sync the live payment session with the
   // provider in place. Recreating it instead would unmount the gateway form
@@ -308,54 +488,28 @@ export function PaymentSection({
   useEffect(() => {
     if (!initRef.current) return;
     if (!isSessionBased || !selectedMethod) return;
-    if (lastTotalRef.current === cart.total) return;
+    // Saved-card init is still loading and will create the session against
+    // the server's current total; recreating it now would supersede the init
+    // and drop the saved default card. Once the session exists this effect
+    // re-runs (paymentSessionId changes) and syncs any difference in place.
+    if (pendingInitRequestIdRef.current === sessionRequestIdRef.current) return;
+    if (lastTotalRef.current === rawAmountDue) return;
 
-    lastTotalRef.current = cart.total;
+    lastTotalRef.current = rawAmountDue;
 
     if (!paymentSessionId) {
       createSession(selectedCardRef.current, selectedMethod);
       return;
     }
 
-    const method = selectedMethod;
-    const sync = async () => {
-      try {
-        const result = await updateCheckoutPaymentSession(
-          cart.id,
-          paymentSessionId,
-          { amount: cart.total ?? undefined },
-        );
-        if (!result.success || !result.session) {
-          throw new Error("session update rejected");
-        }
-        // Providers that can't update in place hand back fresh identifiers;
-        // adopting them remounts the form (the `key` changes), which is the
-        // unavoidable case. Identical data keeps the mounted form untouched.
-        const extData = result.session.external_data;
-        if (extData && Object.keys(extData).length > 0) {
-          const next = {
-            ...extData,
-            _external_id: result.session.external_id,
-          };
-          setSessionExternalData((prev) =>
-            JSON.stringify(prev) === JSON.stringify(next) ? prev : next,
-          );
-          setPaymentSessionId(result.session.id);
-        }
-      } catch {
-        // Gateway doesn't support in-place updates — fall back to the
-        // destructive recreate rather than paying against a stale amount.
-        createSession(selectedCardRef.current, method);
-      }
-    };
-    sync();
+    syncSessionAmount(paymentSessionId, rawAmountDue, selectedMethod);
   }, [
-    cart.id,
-    cart.total,
+    rawAmountDue,
     createSession,
     isSessionBased,
     paymentSessionId,
     selectedMethod,
+    syncSessionAmount,
   ]);
 
   const [billStates, isPendingBill] = useCountryStates(
@@ -387,46 +541,30 @@ export function PaymentSection({
     if (!newMethod) return;
 
     if (newMethod.session_required) {
-      // Switching to a session-based method: create session
-      // Reset saved cards state — will be re-initialized
       if (!initRef.current) {
         initRef.current = true;
-        const init = async () => {
-          setLoading(true);
-          let cardId: string | null = null;
-
-          if (isAuthenticated) {
-            try {
-              const result = await getCreditCards();
-              const gatewayCards = result.data.filter(
-                (card) => card.gateway_payment_profile_id,
-              );
-              setSavedCards(gatewayCards);
-              if (gatewayCards.length > 0) {
-                const defaultCard =
-                  gatewayCards.find((c) => c.default) || gatewayCards[0];
-                cardId = defaultCard.gateway_payment_profile_id;
-                setSelectedCardId(cardId);
-              }
-            } catch {
-              // proceed without saved cards
-            }
-          }
-
-          selectedCardRef.current = cardId;
-          lastTotalRef.current = cart.total;
-          await createSession(cardId, newMethod);
-        };
-        init();
+        initSessionWithSavedCards(newMethod);
       } else {
-        createSession(selectedCardRef.current, newMethod);
+        // The new method's own cards from the list already loaded; another
+        // method's would be charged where they were never saved.
+        const methodCards = cardsForMethod(
+          allCardsRef.current ?? [],
+          newMethod,
+        );
+        const defaultCard =
+          methodCards.find((c) => c.default) || methodCards[0];
+        const cardId = defaultCard?.gateway_payment_profile_id ?? null;
+        setSavedCards(methodCards);
+        setSelectedCardId(cardId);
+        selectedCardRef.current = cardId;
+        createSession(cardId, newMethod);
       }
     } else {
       // Switching to a direct method: invalidate any in-flight session
       // request so a late-resolving createSession won't repopulate state.
       sessionRequestIdRef.current += 1;
       setSessionExternalData(null);
-      setPaymentSessionId(null);
+      adoptSessionId(null);
       setGatewayError(null);
       gatewayHandleRef.current = null;
       setLoading(false);
@@ -437,58 +575,209 @@ export function PaymentSection({
     setBillAddress((prev) => updateAddressField(prev, field, value));
   };
 
+  const saveBillingAddress = useCallback(
+    (): Promise<Cart | null> =>
+      onUpdateBillingAddress(
+        useShippingForBilling
+          ? { use_shipping: true }
+          : { billing_address: formDataToAddress(billAddress) },
+      ),
+    [useShippingForBilling, billAddress, onUpdateBillingAddress],
+  );
+
+  // Resolves false when an amount update in flight failed or was superseded.
+  // It waits for every update, including one started meanwhile.
+  const awaitAmountSync = useCallback(async (): Promise<boolean> => {
+    for (
+      let amountSync = amountSyncRef.current;
+      amountSync;
+      amountSync = amountSyncRef.current
+    ) {
+      if (!(await amountSync)) return false;
+    }
+    return true;
+  }, []);
+
   // ── Auto-complete after gateway approval (PayPal popup / Adyen sessions) ──
+  // "not_started" when completion never reached the payment (one already in
+  // flight, or the billing address could not be saved).
   const handleGatewayApproved = useCallback(
-    async (sessionResult?: string) => {
-      if (completionInFlightRef.current) return;
-      if (!paymentSessionId) return;
+    async (
+      sessionResult?: string,
+      // PayPal only: the session version its popup opened at, null when no
+      // open was recorded for this session.
+      openedVersion?: number | null,
+    ): Promise<"completed" | "failed" | "not_started"> => {
+      if (completionInFlightRef.current) return "not_started";
+      if (!paymentSessionId) return "not_started";
+
+      // Read before the save: an amount update finishing during it would
+      // overwrite the snapshot with a figure the buyer never approved.
+      const approvedAmount =
+        sessionSnapshotsRef.current.get(paymentSessionId)?.amount;
+      const updateInFlightAtApproval = amountSyncRef.current !== null;
 
       completionInFlightRef.current = true;
       setProcessing(true);
       setGatewayError(null);
+      setTotalNotice(null);
 
       try {
-        // Update billing address
-        let addressSuccess: boolean;
-        if (useShippingForBilling) {
-          addressSuccess = await onUpdateBillingAddress({
-            use_shipping: true,
-          });
-        } else {
-          const billingData = formDataToAddress(billAddress);
-          addressSuccess = await onUpdateBillingAddress({
-            billing_address: billingData,
-          });
-        }
-
-        if (!addressSuccess) {
+        const updatedCart = await saveBillingAddress();
+        if (!updatedCart) {
           setProcessing(false);
           completionInFlightRef.current = false;
           setGatewayError(t("failedToSaveBilling"));
-          return;
+          return "not_started";
+        }
+        // The buyer approved the amount the session held, which can predate
+        // both the saved address and the total on screen (PayPal's popup
+        // never passes through submit). An update patches the same PayPal
+        // order, and the capture takes its patched amount, so an update in
+        // flight at any point here leaves the approved figure in doubt.
+        // Completing on any mismatch would settle an amount the buyer did not
+        // approve, or one the order no longer totals.
+        const current = sessionSnapshotsRef.current.get(paymentSessionId);
+        // An update that finished while the popup was open patched the order
+        // to an amount the buyer never saw there.
+        const updatedSinceOpen =
+          openedVersion !== undefined &&
+          (openedVersion === null || current?.version !== openedVersion);
+        if (
+          updatedSinceOpen ||
+          approvedAmount === undefined ||
+          updateInFlightAtApproval ||
+          amountSyncRef.current !== null ||
+          !sameAmount(amountDueOf(updatedCart), approvedAmount) ||
+          !sameAmount(current?.amount, approvedAmount)
+        ) {
+          setTotalNotice(t("totalChanged"));
+          setProcessing(false);
+          completionInFlightRef.current = false;
+          return "not_started";
         }
 
-        await onPaymentComplete({
+        const completed = await onPaymentComplete({
           type: "session",
           sessionId: paymentSessionId,
           sessionResult,
         });
+        if (completed) return "completed";
+
+        completionInFlightRef.current = false;
+        return "failed";
       } catch {
         setGatewayError(t("paymentError"));
         setProcessing(false);
         completionInFlightRef.current = false;
+        return "not_started";
       }
     },
-    [
-      paymentSessionId,
-      useShippingForBilling,
-      billAddress,
-      onUpdateBillingAddress,
-      onPaymentComplete,
-      setProcessing,
-      t,
-    ],
+    [paymentSessionId, saveBillingAddress, onPaymentComplete, setProcessing, t],
   );
+
+  // PayPal keeps the session open when it declined the buyer's funding
+  // source, so they can pick another in the same window. Only a session that
+  // can no longer be paid is replaced: a completed one has already taken the
+  // money when placing the order failed, and one we could not read may have,
+  // so a new session would let the buyer pay twice.
+  // After a failed completion, opens a new session only when the current one
+  // can no longer be paid, and answers the current one's status.
+  const replaceSessionIfUnpayable = useCallback(async () => {
+    if (!paymentSessionId || !selectedMethod) return undefined;
+
+    const requestId = sessionRequestIdRef.current;
+    const current = await getCheckoutPaymentSession(cart.id, paymentSessionId);
+    const status = current.success ? current.session?.status : undefined;
+    // The shopper may have picked another method meanwhile; its session stands.
+    if (requestId !== sessionRequestIdRef.current) return status;
+    if (status === "failed" || status === "canceled" || status === "expired") {
+      createSession(selectedCardRef.current, selectedMethod);
+    }
+    return status;
+  }, [cart.id, createSession, paymentSessionId, selectedMethod]);
+
+  // The session version each PayPal popup opened at, so an approval can be
+  // matched to the amount the buyer saw in it.
+  const paypalOpenedRef = useRef<{ sessionId: string; version: number } | null>(
+    null,
+  );
+  const handlePayPalOpen = useCallback((): void => {
+    const sessionId = currentSessionIdRef.current;
+    const held = sessionId
+      ? sessionSnapshotsRef.current.get(sessionId)
+      : undefined;
+    paypalOpenedRef.current =
+      sessionId && held ? { sessionId, version: held.version } : null;
+  }, []);
+
+  const handlePayPalApproved =
+    useCallback(async (): Promise<PayPalApprovalOutcome> => {
+      const opened = paypalOpenedRef.current;
+      const result = await handleGatewayApproved(
+        undefined,
+        opened && opened.sessionId === paymentSessionId ? opened.version : null,
+      );
+      if (result === "completed") return "completed";
+      if (result === "not_started") return "failed";
+
+      const status = await replaceSessionIfUnpayable();
+      if (status === "pending" || status === "processing") return "restart";
+      return "failed";
+    }, [handleGatewayApproved, paymentSessionId, replaceSessionIfUnpayable]);
+
+  // Adyen's session opens unpayable: Spree makes it payable at the amount it
+  // holds, and Drop-in pays it with the session data that comes back.
+  const handleAdyenBeforeSubmit = useCallback(async (): Promise<string> => {
+    if (!paymentSessionId) throw new Error(t("failedToInitPayment"));
+    // A submit overtaking an amount update would pay the old figure.
+    if (!(await awaitAmountSync())) throw new Error(t("failedToInitPayment"));
+
+    const result = await updateCheckoutPaymentSession(
+      cart.id,
+      paymentSessionId,
+      { external_data: { submit: true } },
+    );
+    const payableSessionData = result.success
+      ? result.session?.external_data?.session_data
+      : undefined;
+    if (typeof payableSessionData !== "string" || !payableSessionData) {
+      throw new Error(
+        (!result.success && result.error) || t("failedToInitPayment"),
+      );
+    }
+    return payableSessionData;
+  }, [awaitAmountSync, cart.id, paymentSessionId, t]);
+
+  // A failed completion leaves Drop-in mounted while Adyen keeps the session
+  // open for another try; only a session that can no longer be paid is
+  // replaced.
+  const handleAdyenApproved = useCallback(
+    async (sessionResult: string) => {
+      const result = await handleGatewayApproved(sessionResult);
+      if (result === "failed") await replaceSessionIfUnpayable();
+    },
+    [handleGatewayApproved, replaceSessionIfUnpayable],
+  );
+
+  // Pay Now waits for Drop-in, which shows its own message when an attempt
+  // ends without a payment. After a refusal or error the session may be over
+  // (expired, or refused by Spree), so it is replaced when it can no longer be
+  // paid; invalid fields leave it as it is.
+  const handleAdyenFailed = useCallback(
+    (reason: "invalid" | "ended") => {
+      setProcessing(false);
+      if (reason === "ended") void replaceSessionIfUnpayable();
+    },
+    [setProcessing, replaceSessionIfUnpayable],
+  );
+
+  const stopForNewTotal = useCallback((): { error: string } => {
+    const msg = t("totalChanged");
+    setTotalNotice(msg);
+    setProcessing(false);
+    return { error: msg };
+  }, [setProcessing, t]);
 
   // ── Submit ──────────────────────────────────────────────────────────
   useImperativeHandle(
@@ -497,27 +786,21 @@ export function PaymentSection({
       submit: async () => {
         if (completionInFlightRef.current) return {};
         completionInFlightRef.current = true;
+        setTotalNotice(null);
 
         try {
           // Zero amount — no payment needed
           if (isZeroAmount) {
             setProcessing(true);
             try {
-              // Still update billing address
-              let addressSuccess: boolean;
-              if (useShippingForBilling) {
-                addressSuccess = await onUpdateBillingAddress({
-                  use_shipping: true,
-                });
-              } else {
-                const billingData = formDataToAddress(billAddress);
-                addressSuccess = await onUpdateBillingAddress({
-                  billing_address: billingData,
-                });
-              }
-              if (!addressSuccess) {
+              const updatedCart = await saveBillingAddress();
+              if (!updatedCart) {
                 setProcessing(false);
                 return { error: t("failedToSaveBilling") };
+              }
+              // Tax by the billing address can make the order payable.
+              if (!sameAmount(amountDueOf(updatedCart), rawAmountDue)) {
+                return stopForNewTotal();
               }
               await onPaymentComplete({ type: "direct" });
               return {};
@@ -537,29 +820,62 @@ export function PaymentSection({
 
           try {
             // 1. Update billing address
-            let addressSuccess: boolean;
-            if (useShippingForBilling) {
-              addressSuccess = await onUpdateBillingAddress({
-                use_shipping: true,
-              });
-            } else {
-              const billingData = formDataToAddress(billAddress);
-              addressSuccess = await onUpdateBillingAddress({
-                billing_address: billingData,
-              });
-            }
-
-            if (!addressSuccess) {
+            const updatedCart = await saveBillingAddress();
+            if (!updatedCart) {
               setProcessing(false);
               return { error: t("failedToSaveBilling") };
+            }
+
+            // When tax follows the billing address, saving it can change the
+            // total. A session still holds the amount shown before, and
+            // paying now would charge that figure for an order that can no
+            // longer be placed; a direct payment would place the order at a
+            // total the buyer never saw. The buyer reviews the new total and
+            // pays again (a session is moved to it first).
+            if (!sameAmount(amountDueOf(updatedCart), rawAmountDue)) {
+              return stopForNewTotal();
             }
 
             // 2. Process payment based on method type
             if (selectedMethod.session_required) {
               // Session-based flow (Stripe, Adyen, etc.)
+              if (!(await awaitAmountSync())) {
+                setProcessing(false);
+                return { error: t("failedToInitPayment") };
+              }
               if (!paymentSessionId || !sessionExternalData) {
                 setProcessing(false);
                 return { error: t("failedToInitPayment") };
+              }
+              // The cart and the session may have moved during the wait (a
+              // gift card removed in the summary, say). Pay only when both
+              // still hold the amount the buyer pressed Pay now for.
+              const held = sessionSnapshotsRef.current.get(paymentSessionId);
+              if (!sameAmount(amountDueRef.current, rawAmountDue)) {
+                return stopForNewTotal();
+              }
+              if (!sameAmount(held?.amount, rawAmountDue)) {
+                // Move the session to the total, so the next Pay now can go
+                // through rather than stopping here again.
+                if (currentSessionIdRef.current === paymentSessionId) {
+                  syncSessionAmount(
+                    paymentSessionId,
+                    rawAmountDue,
+                    selectedMethod,
+                  );
+                }
+                return stopForNewTotal();
+              }
+              // A sync that replaced the session left this attempt holding the
+              // old id and client secret. The form now shows the new session.
+              if (
+                currentSessionIdRef.current !== paymentSessionId ||
+                held?.data !== JSON.stringify(sessionExternalData)
+              ) {
+                const msg = t("failedToInitPayment");
+                setGatewayError(msg);
+                setProcessing(false);
+                return { error: msg };
               }
               const basePath = extractBasePath(window.location.pathname);
               const returnUrl = `${window.location.origin}${basePath}/confirm-payment/${cart.id}?session=${paymentSessionId}`;
@@ -643,13 +959,15 @@ export function PaymentSection({
     }),
     [
       isZeroAmount,
+      rawAmountDue,
       selectedMethod,
       paymentSessionId,
       sessionExternalData,
       selectedCardId,
-      useShippingForBilling,
-      billAddress,
-      onUpdateBillingAddress,
+      saveBillingAddress,
+      awaitAmountSync,
+      syncSessionAmount,
+      stopForNewTotal,
       onPaymentComplete,
       cart.id,
       setProcessing,
@@ -666,6 +984,14 @@ export function PaymentSection({
         <h2 className="text-lg font-bold text-gray-900">
           {t("paymentMethod")}
         </h2>
+        {totalNotice && (
+          <div className="mt-2 rounded-sm border border-red-300 bg-red-50 px-4 py-3">
+            <p className="text-sm text-red-700 flex items-center gap-2">
+              <CircleAlert className="h-4 w-4 flex-shrink-0" />
+              {totalNotice}
+            </p>
+          </div>
+        )}
         <div className="mt-2 rounded-sm border bg-gray-50 px-4 py-6 text-center">
           <Info
             className="w-8 h-8 text-gray-300 mx-auto mb-2"
@@ -694,6 +1020,7 @@ export function PaymentSection({
                 loadingStates={isPendingBill}
                 onChange={updateBillAddress}
                 idPrefix="bill"
+                autoCompleteSection="billing"
               />
             </div>
           )}
@@ -726,6 +1053,15 @@ export function PaymentSection({
       {/* Section Header */}
       <h2 className="text-lg font-bold text-gray-900">{t("paymentMethod")}</h2>
       <p className="text-sm text-gray-500 mt-0.5">{t("secureTransactions")}</p>
+
+      {totalNotice && (
+        <div className="rounded-sm border border-red-300 bg-red-50 px-4 py-3 mt-2">
+          <p className="text-sm text-red-700 flex items-center gap-2">
+            <CircleAlert className="h-4 w-4 flex-shrink-0" />
+            {totalNotice}
+          </p>
+        </div>
+      )}
 
       {/* Inline requirement errors from parent */}
       {errors && errors.length > 0 && (
@@ -929,22 +1265,53 @@ export function PaymentSection({
                                     key={sid}
                                     sessionId={sid}
                                     sessionData={sdata}
+                                    clientKey={
+                                      ext.client_key as string | undefined
+                                    }
+                                    environment={ext.environment}
+                                    amount={
+                                      rawAmountDue
+                                        ? {
+                                            value: adyenMinorUnits(
+                                              rawAmountDue,
+                                              cart.currency,
+                                            ),
+                                            currency: cart.currency,
+                                          }
+                                        : undefined
+                                    }
                                     onReady={handleGatewayReady}
-                                    onApproved={handleGatewayApproved}
+                                    onBeforeSubmit={handleAdyenBeforeSubmit}
+                                    onApproved={handleAdyenApproved}
+                                    onFailed={handleAdyenFailed}
+                                    onShopperAction={onShopperActionChange}
                                   />
                                 </div>
                               ) : null;
                             }
                             case "paypal": {
-                              const orderId = ext.id as string | undefined;
-                              return orderId ? (
+                              const orderId = ext._external_id as
+                                | string
+                                | undefined;
+                              // The client id that created the order; the
+                              // environment variable only covers older
+                              // backends that do not send one.
+                              const clientId =
+                                (ext.client_id as string | undefined) ||
+                                paypalClientId;
+                              const intent =
+                                (ext.intent as string | undefined) ?? "CAPTURE";
+                              return orderId && clientId ? (
                                 <div className="p-4">
                                   <PayPalPaymentForm
                                     key={orderId}
                                     paypalOrderId={orderId}
+                                    clientId={clientId}
+                                    intent={intent}
                                     currency={cart.currency}
                                     onReady={handleGatewayReady}
-                                    onApproved={handleGatewayApproved}
+                                    onOpen={handlePayPalOpen}
+                                    onApproved={handlePayPalApproved}
                                   />
                                 </div>
                               ) : null;
@@ -1005,6 +1372,7 @@ export function PaymentSection({
               loadingStates={isPendingBill}
               onChange={updateBillAddress}
               idPrefix="bill"
+              autoCompleteSection="billing"
             />
           </div>
         )}

@@ -68,6 +68,7 @@ import {
   removeGiftCard,
   selectDeliveryRate,
   updateCartMarket,
+  updateCartPoNumber,
   updateOrderAddresses,
 } from "@/lib/data/checkout";
 
@@ -92,15 +93,49 @@ describe("checkout server actions", () => {
       expect(result).toBe(mockOrder);
     });
 
-    it("falls back to getOrder when cart is null (completed)", async () => {
-      const completedOrder = { ...mockOrder, current_step: "complete" };
+    // A Spree 6 order has completed_at but no checkout step.
+    const placedOrder = {
+      id: "or_1",
+      cart_id: "order-1",
+      number: "R100",
+      completed_at: "2026-11-24T12:00:00.000Z",
+    };
+
+    it("marks the order a completed cart became as complete", async () => {
       mockClient.carts.get.mockRejectedValue(new Error("Not found"));
-      mockClient.orders.get.mockResolvedValue(completedOrder);
+      mockClient.orders.get.mockResolvedValue(placedOrder);
 
       const result = await getCheckoutOrder("order-1");
 
-      expect(mockClient.orders.get).toHaveBeenCalled();
-      expect(result).toBe(completedOrder);
+      expect(mockClient.orders.get).toHaveBeenCalledWith(
+        "order-1",
+        undefined,
+        expect.anything(),
+      );
+      expect(result).toEqual({ ...placedOrder, current_step: "complete" });
+    });
+
+    it("marks a split checkout's order group as complete", async () => {
+      const orderGroup = {
+        id: "ogrp_1",
+        number: "R100",
+        orders: [placedOrder, { ...placedOrder, id: "or_2", number: "R101" }],
+      };
+      mockClient.carts.get.mockRejectedValue(new Error("Not found"));
+      mockClient.orders.get.mockResolvedValue(orderGroup);
+
+      const result = await getCheckoutOrder("order-1");
+
+      expect(result).toEqual({ ...orderGroup, current_step: "complete" });
+    });
+
+    it("answers with the placed order when a newer cart is open", async () => {
+      mockClient.carts.get.mockResolvedValue({ ...mockOrder, id: "cart_new" });
+      mockClient.orders.get.mockResolvedValue(placedOrder);
+
+      const result = await getCheckoutOrder("order-1");
+
+      expect(result).toEqual({ ...placedOrder, current_step: "complete" });
     });
 
     it("returns null when both cart and order fail", async () => {
@@ -150,6 +185,45 @@ describe("checkout server actions", () => {
       expect(result).toEqual({
         success: false,
         error: "Failed to update addresses",
+      });
+    });
+  });
+
+  describe("updateCartPoNumber", () => {
+    it("writes the trimmed reference to the cart", async () => {
+      const updatedOrder = { ...mockOrder, po_number: "PO-2026-0418" };
+      mockClient.carts.update.mockResolvedValue(updatedOrder);
+
+      const result = await updateCartPoNumber("order-1", "  PO-2026-0418 ");
+
+      expect(mockClient.carts.update).toHaveBeenCalledWith(
+        "order-1",
+        { po_number: "PO-2026-0418" },
+        { spreeToken: "order-token-123", token: undefined },
+      );
+      expect(result).toEqual({ success: true, cart: updatedOrder });
+    });
+
+    it("clears the reference when the field is emptied", async () => {
+      mockClient.carts.update.mockResolvedValue(mockOrder);
+
+      await updateCartPoNumber("order-1", "   ");
+
+      expect(mockClient.carts.update).toHaveBeenCalledWith(
+        "order-1",
+        { po_number: null },
+        { spreeToken: "order-token-123", token: undefined },
+      );
+    });
+
+    it("returns error on failure", async () => {
+      mockClient.carts.update.mockRejectedValue("unexpected");
+
+      const result = await updateCartPoNumber("order-1", "PO-1");
+
+      expect(result).toEqual({
+        success: false,
+        error: "Failed to save the purchase order number",
       });
     });
   });

@@ -16,6 +16,7 @@ import { trackPurchase } from "@/lib/analytics/gtm";
 import { getCompletedOrder } from "@/lib/data/checkout";
 import { getCachedCompletedOrder } from "@/lib/utils/completed-order-cache";
 import { extractBasePath } from "@/lib/utils/path";
+import { lineItemAmount } from "@/lib/utils/price";
 import { type CompletedPurchase, toPurchase } from "@/lib/utils/purchase";
 
 interface OrderPlacedPageProps {
@@ -141,6 +142,11 @@ export default function OrderPlacedPage({ params }: OrderPlacedPageProps) {
         <p className="text-gray-500">
           {t("orderNumber", { number: purchase.number })}
         </p>
+        {purchase.po_number && (
+          <p className="text-gray-500">
+            {t("poNumber", { number: purchase.po_number })}
+          </p>
+        )}
         <p className="text-sm text-gray-400 mt-2">{t("emailConfirmation")}</p>
         {purchase.split && (
           <p className="text-sm text-gray-500 mt-2">
@@ -198,7 +204,7 @@ export default function OrderPlacedPage({ params }: OrderPlacedPageProps) {
                     </p>
                   </div>
                   <div className="text-sm font-medium text-gray-900">
-                    {formatMoney(item.total, item.currency)}
+                    {formatMoney(lineItemAmount(item), item.currency)}
                   </div>
                 </li>
               ))}

@@ -7,9 +7,16 @@ import type { ReactNode } from "react";
 import { useCallback, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 
+const loadSearchBar = () => import("@/components/search/SearchBar");
+
+/** Start downloading the search bar on intent, so opening it skips the skeleton. */
+const preloadSearchBar = (): void => {
+  void loadSearchBar();
+};
+
 const SearchBar = dynamic(
   () =>
-    import("@/components/search/SearchBar").then((mod) => ({
+    loadSearchBar().then((mod) => ({
       default: mod.SearchBar,
     })),
   {
@@ -51,7 +58,7 @@ export function SearchToggle({
     <header className="sticky top-0 z-50 bg-white border-b border-gray-200 h-16 relative">
       {/* Normal header content */}
       <div
-        className={`absolute inset-0 transition-all duration-300 ease-in-out ${
+        className={`absolute inset-0 transition-[opacity,transform] duration-300 ease-in-out ${
           searchOpen
             ? "translate-y-4 opacity-0 pointer-events-none"
             : "translate-y-0 opacity-100"
@@ -75,6 +82,8 @@ export function SearchToggle({
                 variant="ghost"
                 size="icon-lg"
                 onClick={() => setSearchOpen(true)}
+                onPointerEnter={preloadSearchBar}
+                onFocus={preloadSearchBar}
                 aria-label={t("openSearch")}
                 aria-expanded={searchOpen}
                 aria-controls="search-overlay"
@@ -104,7 +113,7 @@ export function SearchToggle({
         onKeyDown={(e) => {
           if (e.key === "Escape") closeSearch();
         }}
-        className={`absolute inset-0 z-50 transition-all duration-300 ease-in-out ${
+        className={`absolute inset-0 z-50 transition-[opacity,transform] duration-300 ease-in-out ${
           searchOpen
             ? "translate-y-0 opacity-100"
             : "-translate-y-4 opacity-0 pointer-events-none"

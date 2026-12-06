@@ -1,5 +1,5 @@
-import type { Market } from "@spree/sdk";
-import type { Metadata } from "next";
+import type { Market, Store } from "@spree/sdk";
+import type { Metadata, Viewport } from "next";
 import { headers } from "next/headers";
 import { notFound, redirect } from "next/navigation";
 import { NextIntlClientProvider } from "next-intl";
@@ -22,6 +22,7 @@ import {
   getDefaultMarketLocaleTarget,
   getMarketDefaultLocale,
   isLocaleEnabledForMarket,
+  withRoutableLocales,
 } from "@/i18n/markets";
 import {
   buildLocalizedRedirectPath,
@@ -29,7 +30,9 @@ import {
   REQUEST_SEARCH_HEADER,
 } from "@/i18n/routing";
 import { getStorefrontMarkets } from "@/lib/data/markets";
+import { getStore } from "@/lib/data/store";
 import { generateStoreMetadata } from "@/lib/metadata/store";
+import { storeViewport } from "@/lib/metadata/viewport";
 import { buildOrganizationJsonLd } from "@/lib/seo";
 import { getDefaultCountry, getDefaultLocale } from "@/lib/store";
 
@@ -70,6 +73,8 @@ export function generateStaticParams() {
   ];
 }
 
+export const viewport: Viewport = storeViewport;
+
 export async function generateMetadata({
   params,
 }: CountryLocaleLayoutProps): Promise<Metadata> {
@@ -104,9 +109,12 @@ export async function CountryLocaleLayoutContent({
   // requested country/locale pair has not been validated yet; forwarding it to
   // the Store API can fail before we get the Market data needed to redirect an
   // unsupported pair (for example /pl/pl when Poland's Market supports de).
-  const markets = await getStorefrontMarkets()
-    .then((res) => res.data)
-    .catch(() => null);
+  const [markets, store] = await Promise.all([
+    getStorefrontMarkets()
+      .then((res) => res.data)
+      .catch(() => null),
+    getStore(requestedLocale),
+  ]);
 
   const renderStorefront = async (
     availableMarkets: NonNullable<typeof markets>,
@@ -120,6 +128,7 @@ export async function CountryLocaleLayoutContent({
           locale={requestedLocale}
           markets={availableMarkets}
           messages={messages}
+          store={store}
         >
           {children}
         </CountryLocaleProviders>
@@ -178,6 +187,7 @@ interface CountryLocaleProvidersProps {
   locale: Locale;
   markets: Market[];
   messages: IntlMessages;
+  store: Store;
 }
 
 export function CountryLocaleProviders({
@@ -186,17 +196,19 @@ export function CountryLocaleProviders({
   locale,
   markets,
   messages,
+  store,
 }: CountryLocaleProvidersProps) {
   return (
     <NextIntlClientProvider messages={messages} locale={locale}>
       <StoreProvider
         initialCountry={country}
         initialLocale={locale}
-        initialMarkets={markets}
+        initialMarkets={markets.map(withRoutableLocales)}
+        storeName={store.name}
       >
         <AuthProvider>
           <CartProvider>
-            <JsonLd data={buildOrganizationJsonLd()} />
+            <JsonLd data={buildOrganizationJsonLd(store)} />
             {children}
             <CartDrawer />
             <Toaster />
