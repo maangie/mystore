@@ -6,21 +6,21 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { useState } from "react";
+import { MainContent, SkipLink } from "@/components/layout/SkipLink";
 import {
   CheckoutProvider,
   CheckoutSummary,
   useCheckout,
 } from "@/contexts/CheckoutContext";
+import { useStore } from "@/contexts/StoreContext";
 import { POLICY_LINKS } from "@/lib/constants/policies";
-import { getStoreName } from "@/lib/store";
 import { extractBasePath } from "@/lib/utils/path";
-
-const storeName = getStoreName();
 
 function CheckoutHeader() {
   const pathname = usePathname();
   const basePath = extractBasePath(pathname);
   const t = useTranslations("checkoutLayout");
+  const { storeName } = useStore();
 
   return (
     <header className="flex items-center justify-between h-16">
@@ -51,6 +51,7 @@ function CheckoutFooter() {
   const basePath = extractBasePath(pathname);
   const t = useTranslations("checkoutLayout");
   const tp = useTranslations("policies");
+  const { storeName } = useStore();
 
   return (
     <footer className="py-4 text-xs text-gray-500 border-t border-gray-200 mt-auto flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -114,6 +115,7 @@ interface CheckoutLayoutProps {
 function CheckoutLayoutContent({ children }: CheckoutLayoutProps) {
   return (
     <div className="min-h-screen flex flex-col bg-white">
+      <SkipLink />
       {/* Mobile header */}
       <div className="lg:hidden border-b border-gray-200">
         <div className="px-5">
@@ -133,7 +135,7 @@ function CheckoutLayoutContent({ children }: CheckoutLayoutProps) {
             <div className="hidden lg:block mb-8">
               <CheckoutHeader />
             </div>
-            {children}
+            <MainContent>{children}</MainContent>
           </div>
           <div className="px-5 lg:pl-10 lg:pr-12 pb-4">
             <CheckoutFooter />

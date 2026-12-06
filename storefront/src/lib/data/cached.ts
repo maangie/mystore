@@ -13,6 +13,18 @@ export const PRODUCT_PAGE_EXPAND = [
   "categories.ancestors",
 ];
 
+/** Product page expand on marketplace builds: adds the "Sold by" seller. */
+export const MARKETPLACE_PRODUCT_PAGE_EXPAND = [
+  ...PRODUCT_PAGE_EXPAND,
+  "seller",
+];
+
+/** Expand list used on the category page and its metadata. */
+export const CATEGORY_PAGE_EXPAND = ["ancestors", "children"];
+
+/** Products on each page of a listing (the first is rendered on the server). */
+export const LISTING_PAGE_SIZE = 12;
+
 /** Slim expand used by generateProductMetadata (needs only the primary image for og:image). */
 export const PRODUCT_METADATA_EXPAND = ["primary_media"];
 

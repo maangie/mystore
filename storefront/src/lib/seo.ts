@@ -1,5 +1,6 @@
-import type { Category, Media, Product } from "@spree/sdk";
-import { ensureProtocol, getStoreName, getStoreUrl } from "@/lib/store";
+import type { Category, Media, Product, Store, Variant } from "@spree/sdk";
+import { ensureProtocol, getStoreUrl } from "@/lib/store";
+import { LISTING_PARAM_KEYS } from "@/lib/utils/listing-search-params";
 
 /**
  * Default social image path (stored in public/).
@@ -57,21 +58,115 @@ export function buildProductJsonLd(
     schema.image = imageUrls;
   }
 
-  if (product.price?.amount && product.price?.currency) {
+  const variants = product.variants ?? [];
+  // Products with no or one variant keep the product-level Offer.
+  const variantOffers =
+    variants.length > 1 ? buildVariantOffers(variants, canonicalUrl) : [];
+  if (variantOffers.length > 0) {
+    schema.offers =
+      variantOffers.length === 1 ? variantOffers[0] : variantOffers;
+  } else if (product.price?.amount && product.price?.currency) {
     schema.offers = {
       "@type": "Offer",
       url: canonicalUrl,
       priceCurrency: product.price.currency,
       price: product.price.amount,
-      // Matches the product page: stock that cannot be bought is not on offer.
-      availability:
-        product.in_stock && product.purchasable
-          ? "https://schema.org/InStock"
-          : "https://schema.org/OutOfStock",
+      availability: offerAvailability(product),
     };
   }
 
   return schema;
+}
+
+/** Matches the product page: stock that cannot be bought is not on offer. */
+export function isOnOffer(item: {
+  in_stock: boolean;
+  purchasable: boolean;
+}): boolean {
+  return item.in_stock && item.purchasable;
+}
+
+function offerAvailability(item: {
+  in_stock: boolean;
+  purchasable: boolean;
+}): string {
+  return isOnOffer(item)
+    ? "https://schema.org/InStock"
+    : "https://schema.org/OutOfStock";
+}
+
+/**
+ * One Offer per priced variant, so each option's SKU, price and stock are
+ * described. Google's merchant listings take Offers, not an AggregateOffer.
+ */
+function buildVariantOffers(
+  variants: Variant[],
+  canonicalUrl: string,
+): Array<Record<string, unknown>> {
+  return variants.flatMap((variant) => {
+    const { amount, currency } = variant.price ?? {};
+    // Google rejects merchant-listing offers priced at zero.
+    if (!amount || !currency || !(Number(amount) > 0)) return [];
+    return [
+      {
+        "@type": "Offer",
+        url: canonicalUrl,
+        ...(variant.options_text ? { name: variant.options_text } : {}),
+        ...(variant.sku ? { sku: variant.sku } : {}),
+        priceCurrency: currency,
+        price: amount,
+        availability: offerAvailability(variant),
+      },
+    ];
+  });
+}
+
+/**
+ * Build JSON-LD WebSite schema with a SearchAction pointing at the product
+ * listing's search, for the home page.
+ * https://schema.org/WebSite
+ */
+export function buildWebSiteJsonLd(
+  store: Pick<Store, "name">,
+  basePath: string,
+  storeUrl: string,
+): Record<string, unknown> {
+  const homeUrl = buildCanonicalUrl(storeUrl, basePath);
+  return {
+    "@context": "https://schema.org",
+    "@type": "WebSite",
+    name: store.name,
+    url: homeUrl,
+    potentialAction: {
+      "@type": "SearchAction",
+      target: {
+        "@type": "EntryPoint",
+        urlTemplate: `${homeUrl}/products?${LISTING_PARAM_KEYS.query}={search_term_string}`,
+      },
+      "query-input": "required name=search_term_string",
+    },
+  };
+}
+
+/**
+ * Build JSON-LD ItemList schema for the products shown on a listing page.
+ * https://schema.org/ItemList
+ */
+export function buildItemListJsonLd(
+  products: Array<Pick<Product, "name" | "slug">>,
+  basePath: string,
+  storeUrl: string,
+): Record<string, unknown> {
+  return {
+    "@context": "https://schema.org",
+    "@type": "ItemList",
+    itemListElement: products.map((product, index) => ({
+      "@type": "ListItem",
+      position: index + 1,
+      url: buildCanonicalUrl(storeUrl, `${basePath}/products/${product.slug}`),
+      name: product.name,
+    })),
+  };
 }
 
 /**
@@ -126,54 +221,105 @@ export function buildBreadcrumbJsonLd(
   };
 }
 
+/** A profile handle as merchants type it, with or without a leading `@`. */
+const PROFILE_HANDLE = /^@?([\w.-]+)$/;
+
+/** An X (Twitter) username: 1–15 letters, digits or underscores. */
+const TWITTER_USERNAME = /^\w{1,15}$/;
+
+/** A URL that already starts with a scheme (`https://`, `HTTPS://`, `ftp://`). */
+const URL_WITH_SCHEME = /^[a-z][a-z\d+.-]*:\/\//i;
+
 /**
- * Build JSON-LD Organization schema from environment variables.
+ * Parse a profile URL typed with or without its protocol (`x.com/acme`).
+ * Only http(s) URLs with a path are accepted: a bare domain is not a profile,
+ * and a URL with another scheme is dropped rather than rewritten as https.
+ */
+function parseProfileUrl(value: string): URL | null {
+  try {
+    const url = new URL(
+      URL_WITH_SCHEME.test(value) ? value : `https://${value}`,
+    );
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    return url.pathname.length > 1 ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A social profile URL from a Store API value, which holds whatever the
+ * merchant typed in Spree Admin: a handle (`acme`, `@acme`), a URL without
+ * its protocol (`facebook.com/acme`) or a full URL. Anything else is dropped.
+ */
+export function socialProfileUrl(
+  value: string | null | undefined,
+  host: string,
+): string | null {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes("/")) return parseProfileUrl(trimmed)?.href ?? null;
+  const handle = PROFILE_HANDLE.exec(trimmed)?.[1];
+  return handle ? `https://${host}/${handle}` : null;
+}
+
+/**
+ * The store's X (Twitter) account as an `@handle`, for the `twitter:site`
+ * meta tag. Accepts the same handle-or-URL value as `socialProfileUrl`, and
+ * returns null when no valid username can be read from it.
+ */
+export function twitterHandle(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  const candidate = trimmed.includes("/")
+    ? parseProfileUrl(trimmed)?.pathname.split("/")[1]
+    : trimmed;
+  const username = candidate?.replace(/^@/, "");
+  return username && TWITTER_USERNAME.test(username) ? `@${username}` : null;
+}
+
+/**
+ * The store's X profile URL for `sameAs`. A bare handle must be a valid X
+ * username, the same rule `twitterHandle` applies for `twitter:site`.
+ */
+function twitterProfileUrl(value: string | null | undefined): string | null {
+  if (value?.includes("/")) return socialProfileUrl(value, "x.com");
+  const handle = twitterHandle(value);
+  return handle ? `https://x.com/${handle.slice(1)}` : null;
+}
+
+/**
+ * Build JSON-LD Organization schema from the store's name, branding, social
+ * accounts and support email (Spree Admin → Settings → Store).
  * https://schema.org/Organization
  */
-export function buildOrganizationJsonLd(): Record<string, unknown> {
-  const storeName = getStoreName();
+export function buildOrganizationJsonLd(store: Store): Record<string, unknown> {
   const storeUrl = getStoreUrl();
-  const logoUrl = process.env.STORE_LOGO_URL;
-  const facebook = process.env.STORE_FACEBOOK;
-  const twitter = process.env.STORE_TWITTER;
-  const instagram = process.env.STORE_INSTAGRAM;
-  const supportEmail = process.env.STORE_SUPPORT_EMAIL;
 
   const schema: Record<string, unknown> = {
     "@context": "https://schema.org",
     "@type": "Organization",
-    name: storeName,
+    name: store.name,
     ...(storeUrl ? { url: storeUrl } : {}),
   };
 
-  if (logoUrl) {
-    schema.logo = logoUrl;
+  if (store.logo_url) {
+    schema.logo = store.logo_url;
   }
 
-  const sameAs: string[] = [];
-  if (facebook) sameAs.push(facebook);
-  if (twitter) {
-    sameAs.push(
-      twitter.startsWith("http")
-        ? twitter
-        : `https://twitter.com/${twitter.replace("@", "")}`,
-    );
-  }
-  if (instagram) {
-    sameAs.push(
-      instagram.startsWith("http")
-        ? instagram
-        : `https://instagram.com/${instagram.replace("@", "")}`,
-    );
-  }
+  const sameAs = [
+    socialProfileUrl(store.facebook, "facebook.com"),
+    twitterProfileUrl(store.twitter),
+    socialProfileUrl(store.instagram, "instagram.com"),
+  ].filter((url): url is string => url !== null);
   if (sameAs.length > 0) {
     schema.sameAs = sameAs;
   }
 
-  if (supportEmail) {
+  if (store.customer_support_email) {
     schema.contactPoint = {
       "@type": "ContactPoint",
-      email: supportEmail,
+      email: store.customer_support_email,
       contactType: "customer service",
     };
   }

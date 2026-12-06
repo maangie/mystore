@@ -1,16 +1,14 @@
+# Spree Commerce Storefront
+
 [![MIT License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Next.js 16](https://img.shields.io/badge/Next.js-16-black)](https://nextjs.org)
 [![React 19](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=white)](https://react.dev)
 
-# Spree Storefront
-
 A production-ready, headless ecommerce storefront for [Spree Commerce](https://spreecommerce.org), built with Next.js 16, React 19, and the [Spree REST API](https://spreecommerce.org/docs/api-reference). Open source (MIT) and free to customize.
 
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/spree/storefront)
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fspree%2Fstorefront&env=SPREE_API_URL%2CSPREE_PUBLISHABLE_KEY&envDescription=Address+of+your+Spree+server+and+the+publishable+API+key+from+your+Spree+admin&envLink=https%3A%2F%2Fgithub.com%2Fspree%2Fstorefront%2Fblob%2Fmain%2F.env.example&project-name=spree-storefront&repository-name=spree-storefront)
 
 [Live Demo](https://demo.spreecommerce.org) | [Quickstart Docs](https://spreecommerce.org/docs/developer/storefront/nextjs/quickstart) | [TypeScript SDK](https://www.npmjs.com/package/@spree/sdk)
-
-> **You are on `6-0-dev`.** This branch tracks the unreleased Spree 6.0 Store API and SDK, so it can break as those change. For a stable storefront to fork or deploy, use `main`. This branch merges into `main` at the 6.0 release.
 
 ## Why This Storefront
 
@@ -23,6 +21,8 @@ A production-ready, headless ecommerce storefront for [Spree Commerce](https://s
 **One-page checkout.** Guest and authenticated users, multi-shipment, coupon codes, gift cards, and store credit. Stripe, PayPal, and Adyen via Payment Sessions. Card data never touches your server. [Swap providers](https://spreecommerce.org/docs/developer/core-concepts/payments) easily.
 
 **Transactional emails.** Order confirmation, shipping notification, password reset. Built with react-email, sent via Resend, triggered by Spree webhooks.
+
+**Readable by AI agents.** Shopping agents and AI search read the store without scraping it: `/llms.txt` indexes the shop, every product and category page is also served as Markdown, and pages carry schema.org structured data with prices and stock for each variant. See [AI Agents](#ai-agents).
 
 **MIT licensed.** Open source and free to use.
 
@@ -57,6 +57,7 @@ No external performance plugins. No edge-side rendering hacks. The architecture 
 | **Google Tag Manager** and **Google Analytics 4 Ecommerce events** | tracking supported natively |
 | **Store Policies** | Policy pages fetched from Spree API, with consent checkboxes on registration and guest checkout |
 | **SEO-ready** | meta tags, JSON-LD, OpenGraph — all built in |
+| **AI agent-ready** | `/llms.txt`, Markdown versions of product and category pages, and schema.org JSON-LD with per-variant offers. See [AI Agents](#ai-agents) |
 | **Error Tracking** | Sentry integration for both server-side and client-side error monitoring with source maps |
 
 ## Technology
@@ -91,7 +92,7 @@ Project structure, the `src/lib/data/` server actions, and the JWT-in-httpOnly-c
 ### Prerequisites
 
 - Node.js 20+ (required for Next.js 16)
-- A running Spree Commerce 5.4+
+- A running Spree Commerce 6.0.6+
 
 ### Installation
 
@@ -174,6 +175,27 @@ The storefront ships in your project — restyle with Tailwind CSS, swap compone
 ## Transactional Emails
 
 The storefront can render and send its own order, shipment, and account emails with [react-email](https://react.email) and [Resend](https://resend.com), driven by Spree webhooks. See the [Transactional Emails guide](https://spreecommerce.org/docs/developer/storefront/nextjs/emails).
+
+## Catalog Cache Revalidation
+
+Product lists, search and product pages are cached for up to 10 minutes. To show catalog changes at once (for example, a product taken down, archived or set to draft leaving search), subscribe the webhook endpoint (`/api/webhooks/spree`, signed with `SPREE_WEBHOOK_SECRET`) to these events: `product.created`, `product.updated`, `product.deleted`, `product.activated`, `product.approved`, `product.drafted` and `product.archived`. You can use the same endpoint as for emails.
+
+Store settings from Spree Admin → Settings → Store (name, SEO title and description, keywords, logo, social accounts and support email) are cached for up to an hour. Subscribe the same endpoint to `store.updated` to show changes at once.
+
+## AI Agents
+
+Shoppers increasingly send an AI agent to look at a shop for them. The storefront gives agents and AI search engines the same catalog a browser gets, in formats that are cheap to read. It works out of the box; set `NEXT_PUBLIC_SITE_URL` so the links it publishes are absolute.
+
+| What | Where | Details |
+|------|-------|---------|
+| **Store index** | `/llms.txt` | The store's name and description, with links to the home page, products, search, collections, top-level categories, policies and sitemaps. Follows the [llms.txt](https://llmstxt.org) convention |
+| **Markdown pages** | Any product or category URL plus `.md`, for example `/us/en/products/trail-tee.md` | Name, price, original price, stock, variants with SKUs, description, categories and images, without page chrome or scripts. Category pages list their subcategories and the first page of products, each linked to its own Markdown page, and say how many products there are in all. The HTML page links to it with `<link rel="alternate" type="text/markdown">` |
+| **Structured data** | JSON-LD on every page | schema.org `Product` with one `Offer` per priced variant (SKU, price, availability), `BreadcrumbList` on product and category pages, `ItemList` on category and collection pages, `WebSite` with a `SearchAction` on the home page, and `Organization` site-wide |
+| **Sitemaps and robots** | `/robots.txt`, `/sitemap/*.xml` | Every product, category and collection page in each market, with account, cart and checkout pages kept out of crawling. Allow or block specific crawlers in `src/app/robots.ts` |
+
+Agents see what a guest sees: prices and stock for the country and language in the URL, never a signed-in customer's prices or the wholesale portal. Store-provided text is escaped in the Markdown pages and in JSON-LD, so a product name or description cannot inject markup. Markdown responses name the HTML page as canonical in a `Link` header, which tells search engines to prefer the HTML page over the Markdown copy.
+
+Working on the storefront with a coding agent? [AGENTS.md](AGENTS.md) holds the project's conventions and the Spree 6 patterns to follow.
 
 ## Deployment
 

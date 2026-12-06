@@ -1,5 +1,5 @@
 import * as Sentry from "@sentry/nextjs";
-import { sentryDataCollection } from "@/lib/sentry/dataCollection";
+import { PRIVATE_DATA_COLLECTION } from "@/lib/sentry-data-collection";
 
 export async function register() {
   const dsn = process.env.SENTRY_DSN;
@@ -11,7 +11,7 @@ export async function register() {
   if (dsn) {
     Sentry.init({
       dsn,
-      dataCollection: sentryDataCollection(sendDefaultPii),
+      dataCollection: sendDefaultPii ? undefined : PRIVATE_DATA_COLLECTION,
       tracesSampleRate: process.env.NODE_ENV === "development" ? 1.0 : 0.1,
     });
   }
